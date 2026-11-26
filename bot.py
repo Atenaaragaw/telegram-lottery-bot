@@ -1,25 +1,42 @@
 import os
+import json
 import logging
 import asyncio
-import random
 import psycopg2
 import re
 from datetime import datetime, timedelta
 from threading import Thread
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ConversationHandler, filters, ContextTypes
+)
 
 from config import (
     BOT_TOKEN, ADMIN_CHAT_ID, GROUP_CHAT_ID, CHANNEL_CHAT_ID,
-    GROUP_INVITE_LINK, TELE_BIRR_NUMBER, TICKET_PRICE, TOTAL_TICKETS, DATABASE_URL
+    GROUP_INVITE_LINK, TELE_BIRR_NUMBER, DATABASE_URL
 )
+
+LISTING_FEE = int(os.environ.get("LISTING_FEE", 150))
+LISTING_DURATION_DAYS = int(os.environ.get("LISTING_DURATION_DAYS", 30))
+
+# የውይይት ደረጃዎች (Conversation States)
+(
+    REG_NAME, REG_PHONE,
+    LIST_TYPE, LIST_CAT, LIST_LOC, LIST_PRICE, LIST_DESC, LIST_PHOTOS,
+    REQ_TYPE, REQ_LOC, REQ_BUDGET, REQ_PHONE,
+    INQ_PHONE
+) = range(13)
 
 # --- 1. KEEP-ALIVE ሰርቨር ---
 app = Flask('')
+
 @app.route('/')
-def home(): 
-    return "Bot is running with Winner & Repost features!"
+def home():
+    return "የቤትና ንብረት ገበያ ቦት (Multi-Agent Property Bot) በስራ ላይ ነው!"
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
@@ -30,10 +47,13 @@ def keep_alive():
     t.daemon = True
     t.start()
 
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
 logger = logging.getLogger(__name__)
 
-# --- 3. ዳታቤዝ ተግባራት ---
+# --- 2. ዳታቤዝ (POSTGRESQL) ---
 
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL, sslmode='require')
@@ -43,401 +63,739 @@ def init_db():
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        
+
+        # የወኪሎች / ደላሎች / ባለንብረቶች ሰንጠረዥ
         cur.execute('''
-            CREATE TABLE IF NOT EXISTS tickets (
-                id INTEGER PRIMARY KEY,
-                status TEXT DEFAULT '🟢',
-                user_id BIGINT,
-                user_name TEXT,
+            CREATE TABLE IF NOT EXISTS agents (
+                user_id BIGINT PRIMARY KEY,
+                full_name TEXT,
+                agency_name TEXT,
                 phone_number TEXT,
-                expires_at TIMESTAMP
+                verified BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-        
+
+        # የንብረቶች (ቤቶች/ቦታዎች) ሰንጠረዥ
         cur.execute('''
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
+            CREATE TABLE IF NOT EXISTS properties (
+                prop_id SERIAL PRIMARY KEY,
+                agent_id BIGINT REFERENCES agents(user_id),
+                listing_type TEXT,          -- 'ለሽያጭ' ወይም 'ለኪራይ'
+                category TEXT,              -- 'አፓርታማ', 'ቪላ / ጂ+ ቤት', 'የንግድ ቤት / ቢሮ', 'ባዶ ቦታ'
+                location TEXT,
+                price TEXT,
+                description TEXT,
+                photo_ids TEXT,             -- የቴሌግራም file_id ዝርዝር (JSON)
+                status TEXT DEFAULT '🟡',   -- '🟡' በመጠባበቅ ላይ, '🟢' ክፍት/በገበያ ላይ, '🔴' ተሽጧል/ተከራይቷል
+                channel_msg_id BIGINT,
+                group_msg_id BIGINT,
+                payment_expires_at TIMESTAMP,
+                listing_expires_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
 
+        # የገዢዎች እና ተከራዮች ፍላጎት (Leads)
         cur.execute('''
-            CREATE TABLE IF NOT EXISTS archive_rounds (
-                archive_id SERIAL PRIMARY KEY,
-                round_date TIMESTAMP,
-                ticket_id INTEGER,
-                user_id BIGINT,
-                user_name TEXT,
-                phone_number TEXT
+            CREATE TABLE IF NOT EXISTS buyer_leads (
+                lead_id SERIAL PRIMARY KEY,
+                buyer_id BIGINT,
+                buyer_name TEXT,
+                buyer_phone TEXT,
+                wanted_type TEXT,
+                preferred_location TEXT,
+                max_budget TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
 
-        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='tickets' AND column_name='phone_number'")
-        if not cur.fetchone():
-            cur.execute("ALTER TABLE tickets ADD COLUMN phone_number TEXT")
+        # የተጠናቀቁ ሽያጮች እና ኪራዮች ማህደር
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS closed_deals (
+                deal_id SERIAL PRIMARY KEY,
+                prop_id INTEGER,
+                agent_id BIGINT,
+                listing_type TEXT,
+                location TEXT,
+                price TEXT,
+                closed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
 
-        cur.execute("SELECT COUNT(*) FROM tickets")
-        if cur.fetchone()[0] == 0:
-            for i in range(1, TOTAL_TICKETS + 1):
-                cur.execute("INSERT INTO tickets (id, status) VALUES (%s, %s)", (i, '🟢'))
         conn.commit()
         cur.close()
     except Exception as e:
-        logger.error(f"Error initializing database: {e}")
+        logger.error(f"DB Init Error: {e}")
     finally:
-        if conn: conn.close()
+        if conn:
+            conn.close()
 
-def db_get_all_tickets():
-    conn = None
-    rows = []
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
+def db_get_agent(user_id):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id, full_name, agency_name, phone_number FROM agents WHERE user_id = %s", (user_id,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row
+
+def db_upsert_agent(user_id, full_name, agency_name, phone):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        INSERT INTO agents (user_id, full_name, agency_name, phone_number)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET
+            full_name = EXCLUDED.full_name,
+            agency_name = EXCLUDED.agency_name,
+            phone_number = EXCLUDED.phone_number
+    ''', (user_id, full_name, agency_name, phone))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+def db_create_property(agent_id, l_type, cat, loc, price, desc, photo_ids):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    pay_exp = datetime.now() + timedelta(minutes=30)
+    cur.execute('''
+        INSERT INTO properties (
+            agent_id, listing_type, category, location, price, description,
+            photo_ids, status, payment_expires_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, '🟡', %s)
+        RETURNING prop_id
+    ''', (agent_id, l_type, cat, loc, price, desc, json.dumps(photo_ids), pay_exp))
+    prop_id = cur.fetchone()[0]
+    conn.commit()
+    cur.close()
+    conn.close()
+    return prop_id
+
+def db_get_property(prop_id):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        SELECT p.prop_id, p.agent_id, p.listing_type, p.category, p.location,
+               p.price, p.description, p.photo_ids, p.status,
+               p.channel_msg_id, p.group_msg_id, a.full_name, a.agency_name, a.phone_number
+        FROM properties p
+        JOIN agents a ON p.agent_id = a.user_id
+        WHERE p.prop_id = %s
+    ''', (prop_id,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row
+
+def db_activate_property(prop_id, chan_msg_id, grp_msg_id):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    list_exp = datetime.now() + timedelta(days=LISTING_DURATION_DAYS)
+    cur.execute('''
+        UPDATE properties
+        SET status = '🟢', channel_msg_id = %s, group_msg_id = %s,
+            payment_expires_at = NULL, listing_expires_at = %s
+        WHERE prop_id = %s
+    ''', (chan_msg_id, grp_msg_id, list_exp, prop_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+def db_close_property(prop_id):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT agent_id, listing_type, location, price FROM properties WHERE prop_id = %s", (prop_id,))
+    row = cur.fetchone()
+    if row:
         cur.execute('''
-            UPDATE tickets SET status = '🟢', user_id = NULL, phone_number = NULL, expires_at = NULL 
-            WHERE status = '🟡' AND expires_at < %s
-        ''', (datetime.now(),))
-        conn.commit()
-        cur.execute("SELECT id, status, user_id, user_name, phone_number FROM tickets ORDER BY id")
-        rows = cur.fetchall()
-        cur.close()
-    except Exception as e:
-        logger.error(f"Error in get_all_tickets: {e}")
-    finally:
-        if conn: conn.close()
+            INSERT INTO closed_deals (prop_id, agent_id, listing_type, location, price)
+            VALUES (%s, %s, %s, %s, %s)
+        ''', (prop_id, row[0], row[1], row[2], row[3]))
+        cur.execute("UPDATE properties SET status = '🔴' WHERE prop_id = %s", (prop_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+def db_save_lead(buyer_id, buyer_name, phone, w_type, loc, budget):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute('''
+        INSERT INTO buyer_leads (buyer_id, buyer_name, buyer_phone, wanted_type, preferred_location, max_budget)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING lead_id
+    ''', (buyer_id, buyer_name, phone, w_type, loc, budget))
+    lead_id = cur.fetchone()[0]
+    conn.commit()
+    cur.close()
+    conn.close()
+    return lead_id
+
+def db_get_all_agents():
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT user_id FROM agents WHERE verified = TRUE")
+    rows = [r[0] for r in cur.fetchall()]
+    cur.close()
+    conn.close()
     return rows
 
-def db_update_ticket(ticket_id, status, user_id=None, user_name=None, phone=None, expires_at=None):
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
+def db_get_active_properties(l_type=None):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    if l_type:
         cur.execute('''
-            UPDATE tickets SET status = %s, user_id = %s, user_name = %s, phone_number = %s, expires_at = %s 
-            WHERE id = %s
-        ''', (status, user_id, user_name, phone, expires_at, ticket_id))
-        conn.commit()
-        cur.close()
-    except Exception as e:
-        logger.error(f"Error updating ticket {ticket_id}: {e}")
-    finally:
-        if conn: conn.close()
-
-def db_set_setting(key, value):
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, str(value)))
-        conn.commit()
-        cur.close()
-    except Exception as e:
-        logger.error(f"Error setting {key}: {e}")
-    finally:
-        if conn: conn.close()
-
-def db_get_setting(key):
-    conn = None
-    val = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
-        row = cur.fetchone()
-        val = row[0] if row else None
-        cur.close()
-    except Exception as e:
-        logger.error(f"Error getting setting {key}: {e}")
-    finally:
-        if conn: conn.close()
-    return val
-
-def archive_and_reset_tickets():
-    conn = None
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute('''
-            INSERT INTO archive_rounds (round_date, ticket_id, user_id, user_name, phone_number)
-            SELECT CURRENT_TIMESTAMP, id, user_id, user_name, phone_number 
-            FROM tickets WHERE status = '🔴'
-        ''')
-        cur.execute("UPDATE tickets SET status='🟢', user_id=NULL, user_name=NULL, phone_number=NULL, expires_at=NULL")
-        conn.commit()
-        cur.close()
-    except Exception as e:
-        logger.error(f"Error archiving and resetting tickets: {e}")
-    finally:
-        if conn: conn.close()
-
-# --- 4. ቦት ተግባራት ---
-
-def mask_phone(phone):
-    if not phone: 
-        return "ያልታወቀ"
-    p = str(phone).strip()
-    if len(p) >= 10:
-        return f"{p[:4]}****{p[-2:]}"
-    elif len(p) == 9:
-        return f"{p[:3]}****{p[-2:]}"
+            SELECT prop_id, listing_type, category, location, price
+            FROM properties
+            WHERE status = '🟢' AND listing_type = %s
+            ORDER BY prop_id DESC LIMIT 15
+        ''', (l_type,))
     else:
-        return "****"
+        cur.execute('''
+            SELECT prop_id, listing_type, category, location, price
+            FROM properties
+            WHERE status = '🟢'
+            ORDER BY prop_id DESC LIMIT 15
+        ''')
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
 
-async def update_live_messages(context: ContextTypes.DEFAULT_TYPE):
-    tickets_data = await asyncio.to_thread(db_get_all_tickets)
-    bot_info = await context.bot.get_me()
-    
-    sold_count = sum(1 for t in tickets_data if t[1] == '🔴')
-    remaining = TOTAL_TICKETS - sold_count
+# --- 3. የማስታወቂያ ካርድ አቀራረብ (FORMATTING) ---
 
-    deadline_str = await asyncio.to_thread(db_get_setting, "round_deadline")
-    deadline_display = "አልተወሰነም"
-    if deadline_str:
-        try:
-            dl_dt = datetime.fromisoformat(deadline_str)
-            remaining_time = dl_dt - datetime.now()
-            if remaining_time.total_seconds() > 0:
-                days = int(remaining_time.total_seconds() // 86400)
-                hours = int((remaining_time.total_seconds() % 86400) // 3600)
-                minutes = int((remaining_time.total_seconds() % 3600) // 60)
-                if days > 0:
-                    deadline_display = f"{days} ቀን ከ {hours} ሰዓት"
-                else:
-                    deadline_display = f"{hours} ሰዓት ከ {minutes} ደቂቃ"
-            else:
-                deadline_display = "⚠️ የጊዜ ገደቡ አልፏል!"
-        except:
-            deadline_display = deadline_str
+def format_property_card(prop_row, is_closed=False):
+    (prop_id, agent_id, l_type, cat, loc, price, desc,
+     photo_ids_json, status, _, _, agent_name, agency, agent_phone) = prop_row
 
-    group_text = (
-        f"🔥 **ዕድልዎን የሚፈትኑበት አጓጊ የሎተሪ ሰሌዳ!** 🔥\n"
+    badge = "🔴 **ተሽጧል / ተከራይቷል (ተዘግቷል)**" if is_closed else "🟢 **ክፍት ነው (በገበያ ላይ)**"
+    header_emoji = "🏠" if l_type == "ለሽያጭ" else "🔑"
+
+    return (
+        f"{header_emoji} **{l_type} የቀረበ {cat} — {loc}**\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 **የቲኬቶች ሁኔታ:**\n"
-        f"የተሸጡ: 🔴 **{sold_count}** | የቀሩ: 🟢 **{remaining}**\n"
-        f"⏳ **ዕጣው ሊወጣ የቀረው ጊዜ:** `{deadline_display}`\n"
+        f"🆔 **መለያ ቁጥር:** `#{prop_id}`\n"
+        f"💰 **ዋጋ:** **{price}**\n"
+        f"📍 **አድራሻ / ሰፈር:** {loc}\n"
+        f"📝 **ዝርዝር መግለጫ:** {desc}\n"
         f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎨 **ሁኔታዎች:** 🟢 ክፍት | 🟡 በመጠባበቅ | 🔴 የተሸጠ\n\n"
-        f"👇 **አሁኑኑ የሚፈልጉትን ቁጥር በመጫን ዕድልዎን ይሞክሩ!**"
+        f"🏢 **አቅራቢ / ወኪል:** {agent_name} ({agency})\n"
+        f"📌 **ሁኔታ:** {badge}"
     )
-    
-    sold_list = "\n\n📜 **የተሸጡ ቲኬቶች ዝርዝር:**\n"
-    has_sold = False
-    for t_id, status, u_id, u_name, phone in tickets_data:
-        if status == '🔴':
-            has_sold = True
-            sold_list += f"🎟 ቁጥር {t_id} ➔ **{u_name}** (`{mask_phone(phone)}`)\n"
-    
-    if not has_sold: sold_list = ""
-    
-    final_group_text = group_text + sold_list
-    
-    keyboard = []
-    row = []
-    for t_id, status, u_id, u_name, phone in tickets_data:
-        url = f"https://t.me/{bot_info.username}?start=select_{t_id}"
-        row.append(InlineKeyboardButton(f"{t_id} {status}", url=url))
-        if len(row) == 5:
-            keyboard.append(row); row = []
-    if row: keyboard.append(row)
-    group_markup = InlineKeyboardMarkup(keyboard)
 
-    channel_text = (
-        f"🔥 **የአዲስ ሎተሪ ማስታወቂያ!** 🔥\n\n"
-        f"📊 የተሸጡ: **{sold_count}** | የቀሩ: **{remaining}**\n"
-        f"⏳ ዕጣው ሊወጣ የቀረው ጊዜ: `{deadline_display}`\n\n"
-        f"ለመግዛት ግሩፑን ይቀላቀሉ 👇"
-    )
-    channel_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🎯 ቲኬት ለመግዛት ግሩፑን ይጎብኙ", url=GROUP_INVITE_LINK)]])
-
-    g_msg_id = await asyncio.to_thread(db_get_setting, "group_msg_id")
-    c_msg_id = await asyncio.to_thread(db_get_setting, "chan_msg_id")
-
-    try:
-        if g_msg_id: await context.bot.edit_message_text(final_group_text, chat_id=GROUP_CHAT_ID, message_id=int(g_msg_id), reply_markup=group_markup, parse_mode="Markdown")
-        if c_msg_id: await context.bot.edit_message_text(channel_text, chat_id=CHANNEL_CHAT_ID, message_id=int(c_msg_id), reply_markup=channel_markup, parse_mode="Markdown")
-    except Exception as e:
-        logger.warning(f"Could not edit live messages: {e}")
+# --- 4. መጀመሪያ (/start) እና የንብረት ጥያቄ (DEEP LINK) ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    if context.args and context.args[0].startswith("select_"):
-        ticket_num = int(context.args[0].split("_")[1])
-        await handle_selection(update, context, ticket_num)
-    else:
-        await update.message.reply_text(f"ሰላም {user.first_name}! ቲኬት ለመግዛት ግሩፑን ይጎብኙ፡ {GROUP_INVITE_LINK}")
 
-async def handle_selection(update: Update, context: ContextTypes.DEFAULT_TYPE, ticket_num):
-    user = update.effective_user
-    tickets_data = await asyncio.to_thread(db_get_all_tickets)
-    ticket = next((t for t in tickets_data if t[0] == ticket_num), None)
-    
-    if not ticket or ticket[1] == '🔴':
-        await update.message.reply_text("❌ ይህ ቲኬት ተሽጧል።")
-        return
+    # ከቻናል ወይም ግሩፕ ቁልፍ ተጭነው ሲመጡ: ?start=prop_12
+    if context.args and context.args[0].startswith("prop_"):
+        try:
+            prop_id = int(context.args[0].split("_")[1])
+            prop = await asyncio.to_thread(db_get_property, prop_id)
+            if not prop:
+                await update.message.reply_text("❌ ይቅርታ፣ ይህ ንብረት አልተገኘም።")
+                return ConversationHandler.END
 
-    expiry = datetime.now() + timedelta(minutes=30)
-    await asyncio.to_thread(db_update_ticket, ticket_num, '🟡', user.id, user.full_name, None, expiry)
-    
-    await update.message.reply_text(
-        f"✅ ለቁጥር **{ticket_num}** ቲኬት መርጠዋል።\n\n"
-        f"1️⃣ መጀመሪያ የከፈሉበትን የርስዎን**የስልክ ቁጥር** ይላኩ።\n"
-        f"2️⃣ በመቀጠል የደረሰኝ ፎቶ ይላኩ።\n\n"
-        f"💵 ዋጋ፡ {TICKET_PRICE} ብር | 📱 ቴሌብር፡ `{TELE_BIRR_NUMBER}`", parse_mode="Markdown"
+            photos = json.loads(prop[7]) if prop[7] else []
+            if photos:
+                media = [InputMediaPhoto(pid) for pid in photos[:5]]
+                await context.bot.send_media_group(user.id, media=media)
+
+            card_text = format_property_card(prop, is_closed=(prop[8] == '🔴'))
+            if prop[8] == '🔴':
+                await update.message.reply_text(card_text, parse_mode="Markdown")
+                return ConversationHandler.END
+
+            context.user_data['inquire_prop_id'] = prop_id
+            await update.message.reply_text(
+                f"{card_text}\n\n"
+                f"📞 **ቤቱን/ቦታውን ለማየት ወይም ወኪሉን ለማነጋገር ይፈልጋሉ?**\n"
+                f"እባክዎ **የስልክ ቁጥርዎን** ይላኩ (ለምሳሌ፡ `0911223344`)፦",
+                parse_mode="Markdown"
+            )
+            return INQ_PHONE
+        except Exception as e:
+            logger.error(f"Deep link error: {e}")
+
+    welcome = (
+        f"👋 **እንኳን ወደ አዲስ የቤትና ንብረት ገበያ በደህና መጡ፣ {user.first_name}!**\n\n"
+        f"🏘 **ለገዢዎች እና ተከራዮች፦**\n"
+        f"• `/browse` — ለሽያጭ እና ለኪራይ የቀረቡ ቤቶችን ለማየት\n"
+        f"• `/request` — የሚፈልጉትን ቤት ወይም ቦታ ለማዘዝ\n\n"
+        f"💼 **ለወኪሎች፣ ደላሎች እና ባለንብረቶች፦**\n"
+        f"• `/register` — እንደ ወኪል ወይም ባለንብረት ለመመዝገብ\n"
+        f"• `/list` — የሚሸጥ ወይም የሚከራይ ንብረት ለመለጠፍ\n\n"
+        f"📢 **ዋናው ቻናል እና ግሩፕ፦** {GROUP_INVITE_LINK}"
     )
-    await update_live_messages(context)
+    await update.message.reply_text(welcome, parse_mode="Markdown")
+    return ConversationHandler.END
 
-async def handle_proof(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def receive_inquiry_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = update.message.text.strip()
+    if not re.match(r"^(09|07|\+2519|\+2517)\d{8}$", phone):
+        await update.message.reply_text("⚠️ እባክዎ ትክክለኛ የኢትዮጵያ ስልክ ቁጥር ያስገቡ (ለምሳሌ፡ `0911223344`)፦", parse_mode="Markdown")
+        return INQ_PHONE
+
+    prop_id = context.user_data.get('inquire_prop_id')
+    prop = await asyncio.to_thread(db_get_property, prop_id)
     user = update.effective_user
-    tickets_data = await asyncio.to_thread(db_get_all_tickets)
-    ticket = next((t for t in tickets_data if t[2] == user.id and t[1] == '🟡'), None)
 
-    if not ticket:
-        await update.message.reply_text("ምንም በመጠባበቅ ላይ ያለ ቲኬት የለዎትም።")
+    if prop:
+        agent_id = prop[1]
+        agent_phone = prop[13]
+        lead_msg = (
+            f"🔔 **አዲስ የደንበኛ ጥያቄ (ንብረት #{prop_id})**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🏠 **ንብረት:** {prop[3]} ({prop[4]}) — {prop[5]}\n"
+            f"👤 **የደንበኛ ስም:** {user.full_name}\n"
+            f"📱 **የደንበኛ ስልክ:** `{phone}`\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"እባክዎ ደንበኛውን በፍጥነት ደውለው ያነጋግሩ!"
+        )
+        try:
+            await context.bot.send_message(agent_id, lead_msg, parse_mode="Markdown")
+        except Exception:
+            pass
+        if agent_id != ADMIN_CHAT_ID:
+            await context.bot.send_message(ADMIN_CHAT_ID, lead_msg, parse_mode="Markdown")
+
+        await update.message.reply_text(
+            f"✅ **ጥያቄዎ በተሳካ ሁኔታ ተልኳል!**\n\n"
+            f"የንብረቱ አቅራቢ (**{prop[11]}**) መልእክትዎ ደርሶታል፤ በቅርቡ ይደውልልዎታል።\n"
+            f"📞 የወኪሉ ቀጥታ ስልክ፡ `{agent_phone}`",
+            parse_mode="Markdown"
+        )
+    return ConversationHandler.END
+
+# --- 5. የወኪል ምዝገባ (/register) ---
+
+async def register_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "💼 **የወኪል / ባለንብረት ምዝገባ**\n\n"
+        "እባክዎ **ሙሉ ስምዎን እና የድርጅት/ኤጀንሲ ስም** ያስገቡ (ለምሳሌ፡ `አበበ ከበደ - ቦሌ ሆምስ` ወይም ባለንብረት ከሆኑ `አበበ ከበደ - ባለንብረት`)፦",
+        parse_mode="Markdown"
+    )
+    return REG_NAME
+
+async def register_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['reg_name'] = update.message.text.strip()
+    await update.message.reply_text("📱 አሁን **የስልክ ቁጥርዎን** ያስገቡ (ለምሳሌ፡ `0911223344`)፦", parse_mode="Markdown")
+    return REG_PHONE
+
+async def register_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = update.message.text.strip()
+    if not re.match(r"^(09|07|\+2519|\+2517)\d{8}$", phone):
+        await update.message.reply_text("⚠️ የተሳሳተ የስልክ ቁጥር ነው። እባክዎ እንደ `0911223344` አድርገው ያስገቡ፦", parse_mode="Markdown")
+        return REG_PHONE
+
+    user = update.effective_user
+    raw_name = context.user_data['reg_name']
+    parts = raw_name.split("-", 1)
+    full_name = parts[0].strip()
+    agency = parts[1].strip() if len(parts) > 1 else "የግል ወኪል"
+
+    await asyncio.to_thread(db_upsert_agent, user.id, full_name, agency, phone)
+    await update.message.reply_text(
+        f"✅ **ምዝገባዎ በተሳካ ሁኔታ ተጠናቋል!**\n\n"
+        f"👤 ስም፡ {full_name}\n"
+        f"🏢 ድርጅት/ሁኔታ፡ {agency}\n"
+        f"📱 ስልክ፡ `{phone}`\n\n"
+        f"አሁን በማንኛውም ጊዜ `/list` በመጫን ቤቶችን እና ቦታዎችን መለጠፍ ይችላሉ።",
+        parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+# --- 6. ንብረት የመለጠፍ ሂደት (/list) ---
+
+async def list_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    agent = await asyncio.to_thread(db_get_agent, user.id)
+    if not agent:
+        await update.message.reply_text("⚠️ ንብረት ከመለጠፍዎ በፊት እባክዎ መጀመሪያ `/register` በመጫን ይመዝገቡ።")
+        return ConversationHandler.END
+
+    kb = [[
+        InlineKeyboardButton("🏠 ለሽያጭ", callback_data="ltype_ለሽያጭ"),
+        InlineKeyboardButton("🔑 ለኪራይ", callback_data="ltype_ለኪራይ")
+    ]]
+    await update.message.reply_text(
+        "📋 **አዲስ ንብረት መለጠፊያ**\n\nይህ ንብረት **ለሽያጭ** ነው ወይስ **ለኪራይ**?",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+    return LIST_TYPE
+
+async def list_type_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data['l_type'] = query.data.split("_")[1]
+
+    kb = [
+        [InlineKeyboardButton("🏢 አፓርታማ", callback_data="lcat_አፓርታማ"),
+         InlineKeyboardButton("🏡 ቪላ / ጂ+ ቤት", callback_data="lcat_ቪላ / ጂ+ ቤት")],
+        [InlineKeyboardButton("🏪 የንግድ ቤት / ቢሮ", callback_data="lcat_የንግድ ቤት / ቢሮ"),
+         InlineKeyboardButton("📐 ባዶ ቦታ / መሬት", callback_data="lcat_ባዶ ቦታ")]
+    ]
+    await query.edit_message_text(
+        f"የመረጡት፡ **{context.user_data['l_type']}**\n\nየንብረቱን **ዓይነት** ይምረጡ፦",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+    return LIST_CAT
+
+async def list_cat_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data['l_cat'] = query.data.split("_")[1]
+    await query.edit_message_text(
+        "📍 የንብረቱን **አድራሻ / ሰፈር** ያስገቡ (ለምሳሌ፡ `ቦሌ መድኃኔዓለም`፣ `ሲኤምሲ (CMC)`፣ `ሰሚት`፣ `ካዛንቺስ`)፦",
+        parse_mode="Markdown"
+    )
+    return LIST_LOC
+
+async def list_loc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['l_loc'] = update.message.text.strip()
+    await update.message.reply_text(
+        "💰 **ዋጋውን** ያስገቡ (ለምሳሌ፡ `45,000 ብር በወር` ወይም `16,500,000 ብር`)፦",
+        parse_mode="Markdown"
+    )
+    return LIST_PRICE
+
+async def list_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['l_price'] = update.message.text.strip()
+    await update.message.reply_text(
+        "📝 **የንብረቱን ዝርዝር መግለጫ** ይጻፉ (ለምሳሌ፡ `ባለ 3 መኝታ፣ 2 መታጠቢያ፣ 140 ካሬ፣ 3ኛ ፎቅ፣ ሊፍት እና ጄኔሬተር ያለው`)፦",
+        parse_mode="Markdown"
+    )
+    return LIST_DESC
+
+async def list_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['l_desc'] = update.message.text.strip()
+    context.user_data['l_photos'] = []
+    await update.message.reply_text(
+        "📸 **የንብረቱን ፎቶዎች ይላኩ (ከ 1 እስከ 5 ፎቶዎች)**\n\n"
+        "ፎቶዎቹን አንድ በአንድ ወይም በጋራ ይላኩ። ሲጨርሱ `/done` የሚለውን ይጫኑ/ይጻፉ።",
+        parse_mode="Markdown"
+    )
+    return LIST_PHOTOS
+
+async def list_receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    photos = context.user_data.get('l_photos', [])
+    if len(photos) >= 5:
+        await update.message.reply_text("⚠️ ቢበዛ 5 ፎቶዎች ደርሰዋል። ለመጨረስ `/done` ይላኩ።")
+        return LIST_PHOTOS
+
+    file_id = update.message.photo[-1].file_id
+    photos.append(file_id)
+    context.user_data['l_photos'] = photos
+    await update.message.reply_text(f"✅ ፎቶ {len(photos)}/5 ተመዝግቧል። ተጨማሪ ፎቶ ይላኩ ወይም ከጨረሱ `/done` ይበሉ።")
+    return LIST_PHOTOS
+
+async def list_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    photos = context.user_data.get('l_photos', [])
+    if not photos:
+        await update.message.reply_text("⚠️ እባክዎ `/done` ከማለትዎ በፊት ቢያንስ **1 ፎቶ** ይላኩ።")
+        return LIST_PHOTOS
+
+    user = update.effective_user
+    prop_id = await asyncio.to_thread(
+        db_create_property,
+        user.id,
+        context.user_data['l_type'],
+        context.user_data['l_cat'],
+        context.user_data['l_loc'],
+        context.user_data['l_price'],
+        context.user_data['l_desc'],
+        photos
+    )
+    context.user_data['pending_prop_id'] = prop_id
+
+    await update.message.reply_text(
+        f"⏳ **ንብረት #{prop_id} ተመዝግቧል (ማረጋገጫ በመጠባበቅ ላይ)!**\n\n"
+        f"💵 **የማስታወቂያ ክፍያ:** `{LISTING_FEE} ብር` (ለ {LISTING_DURATION_DAYS} ቀናት በገበያ ላይ ይቆያል)\n"
+        f"📱 **የቴሌብር ቁጥር:** `{TELE_BIRR_NUMBER}`\n\n"
+        f"👉 ክፍያውን በቴሌብር ፈጽመው **የደረሰኝ ስክሪንሾት (ፎቶ)** በ 30 ደቂቃ ውስጥ እዚህ ይላኩ፤ ወዲያውኑ ቻናል ላይ ይለጠፋል!",
+        parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+# --- 7. የቴሌብር ደረሰኝ መቀበያ እና የአድሚን ማጽደቂያ ---
+
+async def handle_payment_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    prop_id = context.user_data.get('pending_prop_id')
+
+    if not prop_id:
+        await update.message.reply_text("ℹ️ ንብረት ለመለጠፍ `/list` ይጫኑ፤ ወይም ያሉ ቤቶችን ለማየት `/browse` ይጫኑ።")
         return
 
-    ticket_num = ticket[0]
-
-    if update.message.text and re.match(r"^(09|07|\+2519|\+2517)\d{8}$", update.message.text.strip()):
-        phone = update.message.text.strip()
-        await asyncio.to_thread(db_update_ticket, ticket_num, '🟡', user.id, user.full_name, phone, ticket[4] if len(ticket)>4 else None)
-        await update.message.reply_text(f"✅ ስልክ ቁጥር {phone} ተመዝግቧል። አሁን የደረሰኝ ፎቶ ይላኩ።")
+    prop = await asyncio.to_thread(db_get_property, prop_id)
+    if not prop or prop[8] != '🟡':
+        await update.message.reply_text("⚠️ ክፍያ የሚጠብቅ የተመዘገበ ንብረት የለዎትም።")
         return
 
-    if update.message.photo or (update.message.text and not re.match(r"^\d+$", update.message.text)):
-        saved_phone = ticket[4] if len(ticket) > 4 else "አልተላከም"
-        caption = f"📩 አዲስ ደረሰኝ፡\nቲኬት፡ {ticket_num}\nስም፡ {user.full_name}\nየከፈለበት ስልክ፡ {saved_phone}\nUser ID: {user.id}"
-        
-        if update.message.photo:
-            await context.bot.send_photo(ADMIN_CHAT_ID, update.message.photo[-1].file_id, caption=caption)
-        else:
-            await context.bot.send_message(ADMIN_CHAT_ID, f"{caption}\n\nጽሑፍ፡ {update.message.text}")
-        
-        await update.message.reply_text("✅ ማረጋገጫው ለአስተዳዳሪ ተልኳል።")
+    # የንብረቱን ፎቶዎች መጀመሪያ ለአድሚኑ መላክ
+    photos = json.loads(prop[7])
+    if photos:
+        media = [InputMediaPhoto(pid) for pid in photos[:5]]
+        await context.bot.send_media_group(ADMIN_CHAT_ID, media=media)
+
+    admin_caption = (
+        f"📩 **አዲስ የንብረት ማስታወቂያ እና ክፍያ**\n"
+        f"Property ID: #{prop_id}\n"
+        f"ወኪል: {prop[11]} ({prop[12]})\n"
+        f"ስልክ: {prop[13]}\n"
+        f"ዓይነት: {prop[2]} | {prop[3]}\n"
+        f"አድራሻ: {prop[4]} | ዋጋ: {prop[5]}\n"
+        f"Agent User ID: {user.id}\n\n"
+        f"👉 ለመልቀቅ `/approve` ወይም ውድቅ ለማድረግ `/reject` ብለው Reply ያድርጉ።"
+    )
+
+    if update.message.photo:
+        await context.bot.send_photo(ADMIN_CHAT_ID, update.message.photo[-1].file_id, caption=admin_caption)
+    else:
+        await context.bot.send_message(ADMIN_CHAT_ID, f"{admin_caption}\n\nየደረሰኝ ጽሑፍ: {update.message.text}")
+
+    await update.message.reply_text("✅ የክፍያ ማረጋገጫዎ ለአስተዳዳሪ ተልኳል! እንደተረጋገጠ ቻናል እና ግሩፕ ላይ ይለጠፋል።")
 
 async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID or not update.message.reply_to_message: return
-    text = update.message.text.lower()
-    content = update.message.reply_to_message.caption or update.message.reply_to_message.text
-    if "User ID:" not in content: return
-    try:
-        uid = int(content.split("User ID:")[1].strip())
-        tnum = int(content.split("ቲኬት፡")[1].split("\n")[0].strip())
-        phone = content.split("የከፈለበት ስልክ፡")[1].split("\n")[0].strip()
-        name = content.split("ስም፡")[1].split("\n")[0].strip()
-    except Exception as e: 
-        logger.error(f"Error parsing admin reply: {e}")
+    if update.effective_user.id != ADMIN_CHAT_ID or not update.message.reply_to_message:
         return
+
+    text = update.message.text.lower()
+    content = update.message.reply_to_message.caption or update.message.reply_to_message.text or ""
+    if "Property ID: #" not in content:
+        return
+
+    try:
+        prop_id = int(content.split("Property ID: #")[1].split("\n")[0].strip())
+        agent_uid = int(content.split("Agent User ID:")[1].split("\n")[0].strip())
+    except Exception as e:
+        logger.error(f"Admin parse error: {e}")
+        return
+
+    prop = await asyncio.to_thread(db_get_property, prop_id)
+    if not prop:
+        return
+
+    bot_info = await context.bot.get_me()
 
     if "/approve" in text:
-        await asyncio.to_thread(db_update_ticket, tnum, '🔴', uid, name, phone, None)
-        await context.bot.send_message(uid, f"🎉 ቲኬት {tnum} ጸድቋል መልካም ዕድል!")
-        await update.message.reply_text(f"✅ ቁጥር {tnum} ተረጋግጧል።")
+        photos = json.loads(prop[7])
+        card_text = format_property_card(prop, is_closed=False)
+        deep_url = f"https://t.me/{bot_info.username}?start=prop_{prop_id}"
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📸 ሁሉንም ፎቶዎች ለማየት እና ቀጠሮ ለመያዝ", url=deep_url)
+        ]])
+
+        chan_msg = await context.bot.send_photo(
+            CHANNEL_CHAT_ID, photo=photos[0], caption=card_text,
+            reply_markup=markup, parse_mode="Markdown"
+        )
+        grp_msg = await context.bot.send_photo(
+            GROUP_CHAT_ID, photo=photos[0], caption=card_text,
+            reply_markup=markup, parse_mode="Markdown"
+        )
+
+        await asyncio.to_thread(db_activate_property, prop_id, chan_msg.message_id, grp_msg.message_id)
+        await context.bot.send_message(agent_uid, f"🎉 **ጸድቋል!** ያስገቡት ንብረት **#{prop_id}** አሁን በቻናል እና በግሩፕ ላይ በይፋ ተለጥፏል!", parse_mode="Markdown")
+        await update.message.reply_text(f"✅ ንብረት #{prop_id} ጸድቆ ቻናልና ግሩፕ ላይ ተለጥፏል!")
+
     elif "/reject" in text:
-        await asyncio.to_thread(db_update_ticket, tnum, '🟢', None, None, None, None)
-        await context.bot.send_message(uid, f"❌ ቲኬት {tnum} ውድቅ ሆኗል። እባክዎ እንደገና የኩረጡ!")
-        await update.message.reply_text(f"❌ ቁጥር {tnum} ውድቅ ተደርጓል።")
-    
-    await update_live_messages(context)
+        await context.bot.send_message(agent_uid, f"❌ ያስገቡት ንብረት **#{prop_id}** በተሳሳተ ክፍያ ወይም ባልተሟላ መረጃ ምክንያት ውድቅ ተደርጓል።", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ ንብረት #{prop_id} ውድቅ ተደርጓል።")
 
-async def open_lottery(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID: return
-    
-    await asyncio.to_thread(archive_and_reset_tickets)
-    
-    default_deadline = datetime.now() + timedelta(days=7)
-    await asyncio.to_thread(db_set_setting, "round_deadline", default_deadline.isoformat())
+# --- 8. ገዢዎች ቤት መፈለጊያ (/browse) እና ማዘዣ (/request) ---
 
-    msg_g = await context.bot.send_message(GROUP_CHAT_ID, "ሰሌዳው እየተዘጋጀ ነው...")
-    msg_c = await context.bot.send_message(CHANNEL_CHAT_ID, "ማስታወቂያ...")
-    await asyncio.to_thread(db_set_setting, "group_msg_id", msg_g.message_id)
-    await asyncio.to_thread(db_set_setting, "chan_msg_id", msg_c.message_id)
-    await update_live_messages(context)
-
-async def post_board(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID: return
-    
-    # አዲሱን የሰሌዳ መልእክት ወደ ግሩፕ እና ቻናል አዲስ ልኮ አዲሱን ID ማስቀመጥ
-    msg_g = await context.bot.send_message(GROUP_CHAT_ID, "ሰሌዳው ይጫናል...")
-    msg_c = await context.bot.send_message(CHANNEL_CHAT_ID, "ማስታወቂያ ይጫናል...")
-    await asyncio.to_thread(db_set_setting, "group_msg_id", msg_g.message_id)
-    await asyncio.to_thread(db_set_setting, "chan_msg_id", msg_c.message_id)
-    await update_live_messages(context)
-    await update.message.reply_text("✅ አዲሱ ሰሌዳ ግሩፕ ላይ ተለጥፏል! ቦቱ ከእንግዲህ ይህንን አዲስ መልእክት ኤዲት ያደርጋል።")
-
-async def pick_winner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID: return
-    
-    tickets_data = await asyncio.to_thread(db_get_all_tickets)
-    sold_tickets = [t for t in tickets_data if t[1] == '🔴']
-    
-    if not sold_tickets:
-        await update.message.reply_text("❌ እስካሁን የተሸጠ ቲኬት የለም፣ አሸናፊ መምረጥ አይቻልም!")
-        return
-    
-    # በዘፈቀደ አንድ የተሸጠ ቲኬት መምረጥ
-    winner = random.choice(sold_tickets)
-    t_id, status, u_id, u_name, phone = winner
-    
-    winner_text = (
-        f"🎉 **እንኳን ደስ አላችሁ! የዕድሉ አሸናፊ ተገኝቷል!** 🎉\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎟 አሸናፊ ቲኬት ቁጥር፡ **{t_id}**\n"
-        f"👤 ስም፡ **{u_name}**\n"
-        f"📱 ስልክ፡ `{mask_phone(phone)}`\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎊 አሸናፊው በዘፈቀደ ተመርጧል! እንኳን ደስ አለዎት!"
+async def browse_properties(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = [[
+        InlineKeyboardButton("🏠 ለሽያጭ", callback_data="browse_ለሽያጭ"),
+        InlineKeyboardButton("🔑 ለኪራይ", callback_data="browse_ለኪራይ"),
+        InlineKeyboardButton("📋 ሁሉንም አሳይ", callback_data="browse_All")
+    ]]
+    await update.message.reply_text(
+        "🔍 **በገበያ ላይ ያሉ ንብረቶችን ይመልከቱ**\nከታች ካሉት አማራጮች አንዱን ይምረጡ፦",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
     )
-    
-    # ለግሩፕ እና ለቻናል ማሳወቅ
-    await context.bot.send_message(GROUP_CHAT_ID, winner_text, parse_mode="Markdown")
+
+async def browse_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    choice = query.data.split("_")[1]
+    l_type = None if choice == "All" else choice
+    label = "ሁሉም ንብረቶች" if choice == "All" else choice
+
+    props = await asyncio.to_thread(db_get_active_properties, l_type)
+    if not props:
+        await query.edit_message_text("📭 በአሁኑ ሰዓት በዚህ ምድብ የተለጠፈ ንብረት የለም። የሚፈልጉትን ቤት ለማዘዝ `/request` ይጫኑ!")
+        return
+
+    bot_info = await context.bot.get_me()
+    text = f"🏘 **በገበያ ላይ ያሉ ንብረቶች ({label})፦**\n\n"
+    buttons = []
+    for pid, ptype, pcat, ploc, pprice in props:
+        text += f"• `#{pid}` | **{ptype}**: {pcat} — **{ploc}** (`{pprice}`)\n"
+        buttons.append([InlineKeyboardButton(
+            f"#{pid} ይመልከቱ — {pcat} ({ploc})",
+            url=f"https://t.me/{bot_info.username}?start=prop_{pid}"
+        )])
+
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="Markdown")
+
+async def req_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = [[
+        InlineKeyboardButton("🏠 መግዛት እፈልጋለሁ", callback_data="wtype_መግዛት"),
+        InlineKeyboardButton("🔑 መከራየት እፈልጋለሁ", callback_data="wtype_መከራየት")
+    ]]
+    await update.message.reply_text(
+        "📝 **የሚፈልጉትን ቤት ወይም ቦታ ይዘዙ**\nምን ማድረግ ይፈልጋሉ?",
+        reply_markup=InlineKeyboardMarkup(kb),
+        parse_mode="Markdown"
+    )
+    return REQ_TYPE
+
+async def req_type_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data['w_type'] = query.data.split("_")[1]
+    await query.edit_message_text("📍 የሚፈልጉትን **ሰፈር እና የቤት ዓይነት** ይጻፉ (ለምሳሌ፡ `ቦሌ ወይም ሲኤምሲ ባለ 2 መኝታ አፓርታማ`)፦", parse_mode="Markdown")
+    return REQ_LOC
+
+async def req_loc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['w_loc'] = update.message.text.strip()
+    await update.message.reply_text("💰 የያዙት **ከፍተኛ በጀት** ስንት ነው? (ለምሳሌ፡ `40,000 ብር በወር` ወይም `15 ሚሊዮን ብር`)፦", parse_mode="Markdown")
+    return REQ_BUDGET
+
+async def req_budget(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['w_budget'] = update.message.text.strip()
+    await update.message.reply_text("📱 ወኪሎች እንዲያገኙዎት **የስልክ ቁጥርዎን** ያስገቡ (ለምሳሌ፡ `0911223344`)፦", parse_mode="Markdown")
+    return REQ_PHONE
+
+async def req_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = update.message.text.strip()
+    if not re.match(r"^(09|07|\+2519|\+2517)\d{8}$", phone):
+        await update.message.reply_text("⚠️ እባክዎ ትክክለኛ የኢትዮጵያ ስልክ ቁጥር ያስገቡ (ለምሳሌ፡ `0911223344`)፦", parse_mode="Markdown")
+        return REQ_PHONE
+
+    user = update.effective_user
+    lead_id = await asyncio.to_thread(
+        db_save_lead, user.id, user.full_name, phone,
+        context.user_data['w_type'], context.user_data['w_loc'], context.user_data['w_budget']
+    )
+
+    lead_alert = (
+        f"🔥 **አዲስ የደንበኛ ትዕዛዝ #{lead_id}** 🔥\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 **ፍላጎት:** {context.user_data['w_type']} — {context.user_data['w_loc']}\n"
+        f"💰 **በጀት:** {context.user_data['w_budget']}\n"
+        f"👤 **ደንበኛ:** {user.full_name}\n"
+        f"📱 **ስልክ:** `{phone}`\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"ተመሳሳይ ቤት/ቦታ ካለዎት ለደንበኛው ይደውሉ ወይም በ `/list` ይለጥፉ!"
+    )
+    agents = await asyncio.to_thread(db_get_all_agents)
+    for aid in set(agents + [ADMIN_CHAT_ID]):
+        try:
+            await context.bot.send_message(aid, lead_alert, parse_mode="Markdown")
+        except Exception:
+            pass
+
+    await update.message.reply_text("✅ **ትዕዛዝዎ ለሁሉም የተመዘገቡ ወኪሎች ተልኳል!** የሚፈልጉትን ቤት ያገኘ ወኪል በቅርቡ ይደውልልዎታል።")
+    return ConversationHandler.END
+
+# --- 9. አድሚን የተሸጠ/የተከራየ መዝጊያ (/sold <id>) ---
+
+async def mark_sold(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_CHAT_ID:
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("አጠቃቀም፡ `/sold <የንብረት_ቁጥር>` (ለምሳሌ፡ `/sold 12`)", parse_mode="Markdown")
+        return
+
+    prop_id = int(context.args[0])
+    prop = await asyncio.to_thread(db_get_property, prop_id)
+    if not prop:
+        await update.message.reply_text("❌ ይህ የንብረት ቁጥር አልተገኘም።")
+        return
+
+    await asyncio.to_thread(db_close_property, prop_id)
+    closed_caption = format_property_card(prop, is_closed=True)
+
     try:
-        await context.bot.send_message(CHANNEL_CHAT_ID, winner_text, parse_mode="Markdown")
-    except:
-        pass
-    
-    await update.message.reply_text(f"✅ አሸናፊው ቁጥር {t_id} ({u_name}) ተመርጦ ለግሩፕ እና ቻናል ተነግሯል!")
+        if prop[9]:
+            await context.bot.edit_message_caption(CHANNEL_CHAT_ID, prop[9], caption=closed_caption, parse_mode="Markdown")
+        if prop[10]:
+            await context.bot.edit_message_caption(GROUP_CHAT_ID, prop[10], caption=closed_caption, parse_mode="Markdown")
+    except Exception as e:
+        logger.warning(f"Could not edit closed captions: {e}")
 
-async def extend_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID: return
-    
-    hours_to_add = 24 * 7 
-    if context.args:
-        try:
-            hours_to_add = int(context.args[0])
-        except ValueError:
-            pass
+    await update.message.reply_text(f"🔴 ንብረት **#{prop_id}** ተሽጧል/ተከራይቷል ተብሎ ተዘግቷል (ወደ ማህደር ገብቷል)!", parse_mode="Markdown")
 
-    current_deadline_str = await asyncio.to_thread(db_get_setting, "round_deadline")
-    base_time = datetime.now()
-    if current_deadline_str:
-        try:
-            parsed_dl = datetime.fromisoformat(current_deadline_str)
-            if parsed_dl > base_time:
-                base_time = parsed_dl 
-        except:
-            pass
-
-    new_deadline = base_time + timedelta(hours=hours_to_add)
-    await asyncio.to_thread(db_set_setting, "round_deadline", new_deadline.isoformat())
-    
-    days_added = hours_to_add // 24
-    await update.message.reply_text(f"✅ የሎተሪው ጊዜ ገደብ በ {days_added} ቀን (ሎች) ተራዝሟል!")
-    await update_live_messages(context)
+# --- 10. ዋና ማስነሻ (MAIN) ---
 
 def main():
     init_db()
     keep_alive()
     app_bot = Application.builder().token(BOT_TOKEN).build()
-    app_bot.add_handler(CommandHandler("start", start))
-    app_bot.add_handler(CommandHandler("open", open_lottery))
-    app_bot.add_handler(CommandHandler("post", post_board))
-    app_bot.add_handler(CommandHandler("winner", pick_winner))
-    app_bot.add_handler(CommandHandler("extend", extend_deadline))
+
+    start_conv = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={INQ_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_inquiry_phone)]},
+        fallbacks=[CommandHandler("start", start)]
+    )
+
+    reg_conv = ConversationHandler(
+        entry_points=[CommandHandler("register", register_start)],
+        states={
+            REG_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, register_name)],
+            REG_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, register_phone)]
+        },
+        fallbacks=[CommandHandler("start", start)]
+    )
+
+    list_conv = ConversationHandler(
+        entry_points=[CommandHandler("list", list_start)],
+        states={
+            LIST_TYPE: [CallbackQueryHandler(list_type_cb, pattern="^ltype_")],
+            LIST_CAT: [CallbackQueryHandler(list_cat_cb, pattern="^lcat_")],
+            LIST_LOC: [MessageHandler(filters.TEXT & ~filters.COMMAND, list_loc)],
+            LIST_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, list_price)],
+            LIST_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, list_desc)],
+            LIST_PHOTOS: [
+                MessageHandler(filters.PHOTO, list_receive_photo),
+                CommandHandler("done", list_done)
+            ]
+        },
+        fallbacks=[CommandHandler("start", start)]
+    )
+
+    req_conv = ConversationHandler(
+        entry_points=[CommandHandler("request", req_start)],
+        states={
+            REQ_TYPE: [CallbackQueryHandler(req_type_cb, pattern="^wtype_")],
+            REQ_LOC: [MessageHandler(filters.TEXT & ~filters.COMMAND, req_loc)],
+            REQ_BUDGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, req_budget)],
+            REQ_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, req_phone)]
+        },
+        fallbacks=[CommandHandler("start", start)]
+    )
+
+    app_bot.add_handler(start_conv)
+    app_bot.add_handler(reg_conv)
+    app_bot.add_handler(list_conv)
+    app_bot.add_handler(req_conv)
+
+    app_bot.add_handler(CommandHandler("browse", browse_properties))
+    app_bot.add_handler(CallbackQueryHandler(browse_cb, pattern="^browse_"))
+    app_bot.add_handler(CommandHandler("sold", mark_sold))
+
     app_bot.add_handler(MessageHandler(filters.REPLY & filters.User(ADMIN_CHAT_ID), admin_decision))
-    app_bot.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.TEXT) & ~filters.COMMAND, handle_proof))
-    
-    print("Bot is up and running with /winner and /post commands!")
+    app_bot.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.TEXT) & ~filters.COMMAND, handle_payment_receipt))
+
+    print("Amharic Multi-Agent Property Marketplace Bot is live!")
     app_bot.run_polling()
 
 if __name__ == '__main__':
