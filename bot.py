@@ -22,6 +22,7 @@ from config import (
 
 LISTING_FEE = int(os.environ.get("LISTING_FEE", 150))
 LISTING_DURATION_DAYS = int(os.environ.get("LISTING_DURATION_DAYS", 30))
+AUTO_PROMO_INTERVAL_HOURS = int(os.environ.get("AUTO_PROMO_INTERVAL_HOURS", 6))
 
 # የውይይት ደረጃዎች (Conversation States)
 (
@@ -30,6 +31,29 @@ LISTING_DURATION_DAYS = int(os.environ.get("LISTING_DURATION_DAYS", 30))
     REQ_TYPE, REQ_LOC, REQ_BUDGET, REQ_PHONE,
     INQ_PHONE
 ) = range(13)
+
+# ቦቱ እራሱ በየጊዜው የሚለጥፋቸው ማስታወቂያዎች (Auto Custom Ads)
+CUSTOM_PROMO_MESSAGES = [
+    (
+        "🏠 **ቤት መግዛት ወይም መከራየት ይፈልጋሉ?** 🔑\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "የሚፈልጉትን የቤት ዓይነት፣ ሰፈር እና በጀት ለእኛ ብቻ ይንገሩን! የተመዘገቡ ታማኝ ወኪሎቻችን ቤቱን ፈልገው በቀጥታ ይደውሉልዎታል።\n\n"
+        "👇 ከታች ያለውን ቁልፍ ተጭነው **`/request`** በማለት አሁኑኑ ይዘዙ!"
+    ),
+    (
+        "💼 **ወኪል፣ ደላላ ወይም ባለንብረት ነዎት?** 🏢\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "የሚሸጥ ወይም የሚከራይ ቤት፣ አፓርታማ፣ ቢሮ ወይም ቦታ አለዎት? በሺዎች ለሚቆጠሩ ገዢዎች በቀላሉ ያስተዋውቁ!\n\n"
+        "1️⃣ ቦቱን ከፍተው **`/register`** ብለው ይመዝገቡ\n"
+        "2️⃣ **`/list`** በመጫን ንብረትዎን በፎቶ ይለጥፉ!"
+    ),
+    (
+        "🔍 **በአዲስ አበባ የተረጋገጡ ቤቶችን በአንድ ቦታ ያግኙ!** ✨\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "ያለ ምንም ውጣ ውረድ ለሽያጭ እና ለኪራይ የቀረቡ ወቅታዊ ቤቶችን በፎቶ እና በዋጋ በመመልከት ቀጠሮ ይያዙ።\n\n"
+        "👇 ቦቱን ከፍተው **`/browse`** የሚለውን ይጫኑ!"
+    )
+]
 
 # --- 1. KEEP-ALIVE ሰርቨር ---
 app = Flask('')
@@ -536,7 +560,6 @@ async def handle_payment_receipt(update: Update, context: ContextTypes.DEFAULT_T
         await update.message.reply_text("⚠️ ክፍያ የሚጠብቅ የተመዘገበ ንብረት የለዎትም።")
         return
 
-    # የንብረቱን ፎቶዎች መጀመሪያ ለአድሚኑ መላክ
     photos = json.loads(prop[7])
     if photos:
         media = [InputMediaPhoto(pid) for pid in photos[:5]]
@@ -734,12 +757,90 @@ async def mark_sold(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(f"🔴 ንብረት **#{prop_id}** ተሽጧል/ተከራይቷል ተብሎ ተዘግቷል (ወደ ማህደር ገብቷል)!", parse_mode="Markdown")
 
-# --- 10. ዋና ማስነሻ (MAIN) ---
+# --- 10. ማስታወቂያ መልቀቂያ (/ads - ለአድሚን ብቻ) ---
+
+async def post_ads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_CHAT_ID:
+        return
+
+    bot_info = await context.bot.get_me()
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🤖 ቤት ለመፈለግ / ለመለጠፍ ቦቱን ይጠቀሙ", url=f"https://t.me/{bot_info.username}")
+    ]])
+
+    # 1. ከፎቶ ጋር የተላከ ማስታወቂያ ከሆነ (Caption ላይ /ads ሲኖር)
+    if update.message.photo:
+        raw_caption = update.message.caption or ""
+        ad_body = raw_caption.replace("/ads", "", 1).strip()
+        if not ad_body:
+            await update.message.reply_text("⚠️ እባክዎ ከፎቶው ጋር የማስታወቂያውን ጽሑፍ ያስገቡ (ለምሳሌ፡ `/ads የቤት ዕቃዎች ሽያጭ...`)።")
+            return
+
+        formatted_ad = (
+            f"📢 **ስፖንሰር የተደረገ ማስታወቂያ (AD)** 📢\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{ad_body}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━"
+        )
+        photo_id = update.message.photo[-1].file_id
+        await context.bot.send_photo(GROUP_CHAT_ID, photo=photo_id, caption=formatted_ad, reply_markup=markup, parse_mode="Markdown")
+        await context.bot.send_photo(CHANNEL_CHAT_ID, photo=photo_id, caption=formatted_ad, reply_markup=markup, parse_mode="Markdown")
+        await update.message.reply_text("✅ የፎቶ ማስታወቂያው በግሩፕ እና በቻናል ላይ ተለጥፏል!")
+        return
+
+    # 2. በጽሑፍ ብቻ የተላከ ማስታወቂያ ከሆነ
+    ad_body = " ".join(context.args) if context.args else ""
+    if not ad_body:
+        await update.message.reply_text(
+            "📢 **የ `/ads` ትዕዛዝ አጠቃቀም፦**\n\n"
+            "1️⃣ **በጽሑፍ ብቻ፦** `/ads የማስታወቂያው ጽሑፍ...`\n"
+            "2️⃣ **ከፎቶ ጋር፦** ፎቶ መርጠው Caption ላይ `/ads የማስታወቂያው ጽሑፍ...` ብለው ይላኩ።",
+            parse_mode="Markdown"
+        )
+        return
+
+    formatted_ad = (
+        f"📢 **ስፖንሰር የተደረገ ማስታወቂያ (AD)** 📢\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{ad_body}\n"
+        f"━━━━━━━━━━━━━━━━━━━━━"
+    )
+    await context.bot.send_message(GROUP_CHAT_ID, formatted_ad, reply_markup=markup, parse_mode="Markdown")
+    await context.bot.send_message(CHANNEL_CHAT_ID, formatted_ad, reply_markup=markup, parse_mode="Markdown")
+    await update.message.reply_text("✅ ማስታወቂያው በግሩፕ እና በቻናል ላይ ተለጥፏል!")
+
+# --- 11. ቦቱ እራሱ በየጊዜው የሚለጥፋቸው ማስታወቂያዎች (Auto Custom Ads) ---
+
+async def auto_promo_loop(app_bot: Application):
+    await asyncio.sleep(60)
+    ad_index = 0
+    while True:
+        try:
+            bot_info = await app_bot.bot.get_me()
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🤖 ቦቱን አሁኑኑ ይክፈቱ (Start Bot)", url=f"https://t.me/{bot_info.username}")
+            ]])
+
+            msg_text = CUSTOM_PROMO_MESSAGES[ad_index % len(CUSTOM_PROMO_MESSAGES)]
+            ad_index += 1
+
+            await app_bot.bot.send_message(GROUP_CHAT_ID, msg_text, reply_markup=markup, parse_mode="Markdown")
+            await app_bot.bot.send_message(CHANNEL_CHAT_ID, msg_text, reply_markup=markup, parse_mode="Markdown")
+            logger.info("Auto custom promo ad posted successfully.")
+        except Exception as e:
+            logger.error(f"Error posting auto promo ad: {e}")
+
+        await asyncio.sleep(AUTO_PROMO_INTERVAL_HOURS * 3600)
+
+async def post_init(application: Application):
+    asyncio.create_task(auto_promo_loop(application))
+
+# --- 12. ዋና ማስነሻ (MAIN) ---
 
 def main():
     init_db()
     keep_alive()
-    app_bot = Application.builder().token(BOT_TOKEN).build()
+    app_bot = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
     start_conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
@@ -791,11 +892,13 @@ def main():
     app_bot.add_handler(CommandHandler("browse", browse_properties))
     app_bot.add_handler(CallbackQueryHandler(browse_cb, pattern="^browse_"))
     app_bot.add_handler(CommandHandler("sold", mark_sold))
+    app_bot.add_handler(CommandHandler("ads", post_ads))
+    app_bot.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"^/ads") & filters.User(ADMIN_CHAT_ID), post_ads))
 
     app_bot.add_handler(MessageHandler(filters.REPLY & filters.User(ADMIN_CHAT_ID), admin_decision))
     app_bot.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.TEXT) & ~filters.COMMAND, handle_payment_receipt))
 
-    print("Amharic Multi-Agent Property Marketplace Bot is live!")
+    print("Amharic Multi-Agent Property Marketplace Bot with /ads & Auto Promo is live!")
     app_bot.run_polling()
 
 if __name__ == '__main__':
