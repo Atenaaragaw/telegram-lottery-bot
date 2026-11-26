@@ -7,7 +7,7 @@ ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", 5935470765))
 GROUP_CHAT_ID = int(os.environ.get("GROUP_CHAT_ID", -1004347063089))
 CHANNEL_CHAT_ID = int(os.environ.get("CHANNEL_CHAT_ID", -1003866567193))
 
-GROUP_INVITE_LINK = "https://t.me/Addis_lottery"
+GROUP_INVITE_LINK = "https://t.me/Addis_Properties_1"
 TELE_BIRR_NUMBER = "0912801444"
 TICKET_PRICE = 100
 TOTAL_TICKETS = 50
