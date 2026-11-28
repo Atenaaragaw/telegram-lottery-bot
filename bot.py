@@ -22,7 +22,7 @@ from config import (
 
 LISTING_FEE = int(os.environ.get("LISTING_FEE", 150))
 LISTING_DURATION_DAYS = int(os.environ.get("LISTING_DURATION_DAYS", 30))
-AUTO_PROMO_INTERVAL_HOURS = int(os.environ.get("AUTO_PROMO_INTERVAL_HOURS", 6))
+AUTO_PROMO_INTERVAL_HOURS = int(os.environ.get("AUTO_PROMO_INTERVAL_HOURS", 24))
 
 # የውይይት ደረጃዎች (Conversation States)
 (
