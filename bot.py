@@ -64,11 +64,10 @@ def home():
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=port, use_reloader=False)
 
 def keep_alive():
-    t = Thread(target=run_flask)
-    t.daemon = True
+    t = Thread(target=run_flask, daemon=True)
     t.start()
 
 logging.basicConfig(
@@ -80,16 +79,35 @@ logger = logging.getLogger(__name__)
 # --- 2. ዳታቤዝ (POSTGRESQL) ---
 
 def get_db_connection():
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL environment variable is not set.")
     return psycopg2.connect(DATABASE_URL, sslmode='require')
 
-def init_db():
+def execute_db(query, params=(), fetch=None):
     conn = None
     try:
         conn = get_db_connection()
-        cur = conn.cursor()
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            result = None
+            if fetch == "one":
+                result = cur.fetchone()
+            elif fetch == "all":
+                result = cur.fetchall()
+        conn.commit()
+        return result
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"DB Error: {e}")
+        raise
+    finally:
+        if conn:
+            conn.close()
 
-        # የወኪሎች / ደላሎች / ባለንብረቶች ሰንጠረዥ
-        cur.execute('''
+def init_db():
+    try:
+        execute_db('''
             CREATE TABLE IF NOT EXISTS agents (
                 user_id BIGINT PRIMARY KEY,
                 full_name TEXT,
@@ -99,19 +117,17 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-
-        # የንብረቶች (ቤቶች/ቦታዎች) ሰንጠረዥ
-        cur.execute('''
+        execute_db('''
             CREATE TABLE IF NOT EXISTS properties (
                 prop_id SERIAL PRIMARY KEY,
                 agent_id BIGINT REFERENCES agents(user_id),
-                listing_type TEXT,          -- 'ለሽያጭ' ወይም 'ለኪራይ'
-                category TEXT,              -- 'አፓርታማ', 'ቪላ / ጂ+ ቤት', 'የንግድ ቤት / ቢሮ', 'ባዶ ቦታ'
+                listing_type TEXT,
+                category TEXT,
                 location TEXT,
                 price TEXT,
                 description TEXT,
-                photo_ids TEXT,             -- የቴሌግራም file_id ዝርዝር (JSON)
-                status TEXT DEFAULT '🟡',   -- '🟡' በመጠባበቅ ላይ, '🟢' ክፍት/በገበያ ላይ, '🔴' ተሽጧል/ተከራይቷል
+                photo_ids TEXT,
+                status TEXT DEFAULT '🟡',
                 channel_msg_id BIGINT,
                 group_msg_id BIGINT,
                 payment_expires_at TIMESTAMP,
@@ -119,9 +135,7 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-
-        # የገዢዎች እና ተከራዮች ፍላጎት (Leads)
-        cur.execute('''
+        execute_db('''
             CREATE TABLE IF NOT EXISTS buyer_leads (
                 lead_id SERIAL PRIMARY KEY,
                 buyer_id BIGINT,
@@ -133,9 +147,7 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-
-        # የተጠናቀቁ ሽያጮች እና ኪራዮች ማህደር
-        cur.execute('''
+        execute_db('''
             CREATE TABLE IF NOT EXISTS closed_deals (
                 deal_id SERIAL PRIMARY KEY,
                 prop_id INTEGER,
@@ -146,28 +158,18 @@ def init_db():
                 closed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-
-        conn.commit()
-        cur.close()
     except Exception as e:
         logger.error(f"DB Init Error: {e}")
-    finally:
-        if conn:
-            conn.close()
 
 def db_get_agent(user_id):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT user_id, full_name, agency_name, phone_number FROM agents WHERE user_id = %s", (user_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    return row
+    return execute_db(
+        "SELECT user_id, full_name, agency_name, phone_number FROM agents WHERE user_id = %s",
+        (user_id,),
+        fetch="one"
+    )
 
 def db_upsert_agent(user_id, full_name, agency_name, phone):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute('''
+    execute_db('''
         INSERT INTO agents (user_id, full_name, agency_name, phone_number)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (user_id) DO UPDATE SET
@@ -175,117 +177,79 @@ def db_upsert_agent(user_id, full_name, agency_name, phone):
             agency_name = EXCLUDED.agency_name,
             phone_number = EXCLUDED.phone_number
     ''', (user_id, full_name, agency_name, phone))
-    conn.commit()
-    cur.close()
-    conn.close()
 
 def db_create_property(agent_id, l_type, cat, loc, price, desc, photo_ids):
-    conn = get_db_connection()
-    cur = conn.cursor()
     pay_exp = datetime.now() + timedelta(minutes=30)
-    cur.execute('''
+    row = execute_db('''
         INSERT INTO properties (
             agent_id, listing_type, category, location, price, description,
             photo_ids, status, payment_expires_at
         )
         VALUES (%s, %s, %s, %s, %s, %s, %s, '🟡', %s)
         RETURNING prop_id
-    ''', (agent_id, l_type, cat, loc, price, desc, json.dumps(photo_ids), pay_exp))
-    prop_id = cur.fetchone()[0]
-    conn.commit()
-    cur.close()
-    conn.close()
-    return prop_id
+    ''', (agent_id, l_type, cat, loc, price, desc, json.dumps(photo_ids), pay_exp), fetch="one")
+    return row[0]
 
 def db_get_property(prop_id):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute('''
+    return execute_db('''
         SELECT p.prop_id, p.agent_id, p.listing_type, p.category, p.location,
                p.price, p.description, p.photo_ids, p.status,
                p.channel_msg_id, p.group_msg_id, a.full_name, a.agency_name, a.phone_number
         FROM properties p
         JOIN agents a ON p.agent_id = a.user_id
         WHERE p.prop_id = %s
-    ''', (prop_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
-    return row
+    ''', (prop_id,), fetch="one")
 
 def db_activate_property(prop_id, chan_msg_id, grp_msg_id):
-    conn = get_db_connection()
-    cur = conn.cursor()
     list_exp = datetime.now() + timedelta(days=LISTING_DURATION_DAYS)
-    cur.execute('''
+    execute_db('''
         UPDATE properties
         SET status = '🟢', channel_msg_id = %s, group_msg_id = %s,
             payment_expires_at = NULL, listing_expires_at = %s
         WHERE prop_id = %s
     ''', (chan_msg_id, grp_msg_id, list_exp, prop_id))
-    conn.commit()
-    cur.close()
-    conn.close()
 
 def db_close_property(prop_id):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT agent_id, listing_type, location, price FROM properties WHERE prop_id = %s", (prop_id,))
-    row = cur.fetchone()
+    row = execute_db(
+        "SELECT agent_id, listing_type, location, price FROM properties WHERE prop_id = %s",
+        (prop_id,),
+        fetch="one"
+    )
     if row:
-        cur.execute('''
+        execute_db('''
             INSERT INTO closed_deals (prop_id, agent_id, listing_type, location, price)
             VALUES (%s, %s, %s, %s, %s)
         ''', (prop_id, row[0], row[1], row[2], row[3]))
-        cur.execute("UPDATE properties SET status = '🔴' WHERE prop_id = %s", (prop_id,))
-    conn.commit()
-    cur.close()
-    conn.close()
+        execute_db("UPDATE properties SET status = '🔴' WHERE prop_id = %s", (prop_id,))
 
 def db_save_lead(buyer_id, buyer_name, phone, w_type, loc, budget):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute('''
+    row = execute_db('''
         INSERT INTO buyer_leads (buyer_id, buyer_name, buyer_phone, wanted_type, preferred_location, max_budget)
         VALUES (%s, %s, %s, %s, %s, %s)
         RETURNING lead_id
-    ''', (buyer_id, buyer_name, phone, w_type, loc, budget))
-    lead_id = cur.fetchone()[0]
-    conn.commit()
-    cur.close()
-    conn.close()
-    return lead_id
+    ''', (buyer_id, buyer_name, phone, w_type, loc, budget), fetch="one")
+    return row[0]
 
 def db_get_all_agents():
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT user_id FROM agents WHERE verified = TRUE")
-    rows = [r[0] for r in cur.fetchall()]
-    cur.close()
-    conn.close()
-    return rows
+    rows = execute_db("SELECT user_id FROM agents WHERE verified = TRUE", fetch="all")
+    return [r[0] for r in rows] if rows else []
 
 def db_get_active_properties(l_type=None):
-    conn = get_db_connection()
-    cur = conn.cursor()
     if l_type:
-        cur.execute('''
+        rows = execute_db('''
             SELECT prop_id, listing_type, category, location, price
             FROM properties
             WHERE status = '🟢' AND listing_type = %s
             ORDER BY prop_id DESC LIMIT 15
-        ''', (l_type,))
+        ''', (l_type,), fetch="all")
     else:
-        cur.execute('''
+        rows = execute_db('''
             SELECT prop_id, listing_type, category, location, price
             FROM properties
             WHERE status = '🟢'
             ORDER BY prop_id DESC LIMIT 15
-        ''')
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return rows
+        ''', fetch="all")
+    return rows or []
 
 # --- 3. የማስታወቂያ ካርድ አቀራረብ (FORMATTING) ---
 
@@ -308,12 +272,26 @@ def format_property_card(prop_row, is_closed=False):
         f"📌 **ሁኔታ:** {badge}"
     )
 
+async def send_to_target_chats(bot, send_text_fn=None, send_photo_fn=None):
+    results = {}
+    for label, chat_id in [("group", GROUP_CHAT_ID), ("channel", CHANNEL_CHAT_ID)]:
+        if not chat_id:
+            logger.warning(f"Skipping {label} post: chat ID is not configured.")
+            continue
+        try:
+            if send_photo_fn:
+                results[label] = await send_photo_fn(chat_id)
+            elif send_text_fn:
+                results[label] = await send_text_fn(chat_id)
+        except Exception as e:
+            logger.error(f"Error posting to {label} ({chat_id}): {e}")
+    return results
+
 # --- 4. መጀመሪያ (/start) እና የንብረት ጥያቄ (DEEP LINK) ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
-    # ከቻናል ወይም ግሩፕ ቁልፍ ተጭነው ሲመጡ: ?start=prop_12
     if context.args and context.args[0].startswith("prop_"):
         try:
             prop_id = int(context.args[0].split("_")[1])
@@ -356,6 +334,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(welcome, parse_mode="Markdown")
     return ConversationHandler.END
 
+async def cancel_conv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("❌ ሂደቱ ተሰርዟል። እንደገና ለመጀመር `/start` ይጫኑ።")
+    return ConversationHandler.END
+
 async def receive_inquiry_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     phone = update.message.text.strip()
     if not re.match(r"^(09|07|\+2519|\+2517)\d{8}$", phone):
@@ -382,8 +364,11 @@ async def receive_inquiry_phone(update: Update, context: ContextTypes.DEFAULT_TY
             await context.bot.send_message(agent_id, lead_msg, parse_mode="Markdown")
         except Exception:
             pass
-        if agent_id != ADMIN_CHAT_ID:
-            await context.bot.send_message(ADMIN_CHAT_ID, lead_msg, parse_mode="Markdown")
+        if ADMIN_CHAT_ID and agent_id != ADMIN_CHAT_ID:
+            try:
+                await context.bot.send_message(ADMIN_CHAT_ID, lead_msg, parse_mode="Markdown")
+            except Exception:
+                pass
 
         await update.message.reply_text(
             f"✅ **ጥያቄዎ በተሳካ ሁኔታ ተልኳል!**\n\n"
@@ -560,6 +545,10 @@ async def handle_payment_receipt(update: Update, context: ContextTypes.DEFAULT_T
         await update.message.reply_text("⚠️ ክፍያ የሚጠብቅ የተመዘገበ ንብረት የለዎትም።")
         return
 
+    if not ADMIN_CHAT_ID:
+        await update.message.reply_text("⚠️ የአስተዳዳሪ መለያ አልተዋቀረም።")
+        return
+
     photos = json.loads(prop[7])
     if photos:
         media = [InputMediaPhoto(pid) for pid in photos[:5]]
@@ -584,10 +573,10 @@ async def handle_payment_receipt(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text("✅ የክፍያ ማረጋገጫዎ ለአስተዳዳሪ ተልኳል! እንደተረጋገጠ ቻናል እና ግሩፕ ላይ ይለጠፋል።")
 
 async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID or not update.message.reply_to_message:
+    if not ADMIN_CHAT_ID or update.effective_user.id != ADMIN_CHAT_ID or not update.message.reply_to_message:
         return
 
-    text = update.message.text.lower()
+    text = (update.message.text or "").lower()
     content = update.message.reply_to_message.caption or update.message.reply_to_message.text or ""
     if "Property ID: #" not in content:
         return
@@ -613,21 +602,36 @@ async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("📸 ሁሉንም ፎቶዎች ለማየት እና ቀጠሮ ለመያዝ", url=deep_url)
         ]])
 
-        chan_msg = await context.bot.send_photo(
-            CHANNEL_CHAT_ID, photo=photos[0], caption=card_text,
-            reply_markup=markup, parse_mode="Markdown"
+        posted = await send_to_target_chats(
+            context.bot,
+            send_photo_fn=lambda cid: context.bot.send_photo(
+                cid, photo=photos[0], caption=card_text,
+                reply_markup=markup, parse_mode="Markdown"
+            )
         )
-        grp_msg = await context.bot.send_photo(
-            GROUP_CHAT_ID, photo=photos[0], caption=card_text,
-            reply_markup=markup, parse_mode="Markdown"
-        )
+        chan_msg_id = posted["channel"].message_id if "channel" in posted else None
+        grp_msg_id = posted["group"].message_id if "group" in posted else None
 
-        await asyncio.to_thread(db_activate_property, prop_id, chan_msg.message_id, grp_msg.message_id)
-        await context.bot.send_message(agent_uid, f"🎉 **ጸድቋል!** ያስገቡት ንብረት **#{prop_id}** አሁን በቻናል እና በግሩፕ ላይ በይፋ ተለጥፏል!", parse_mode="Markdown")
+        await asyncio.to_thread(db_activate_property, prop_id, chan_msg_id, grp_msg_id)
+        try:
+            await context.bot.send_message(
+                agent_uid,
+                f"🎉 **ጸድቋል!** ያስገቡት ንብረት **#{prop_id}** አሁን በቻናል እና በግሩፕ ላይ በይፋ ተለጥፏል!",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
         await update.message.reply_text(f"✅ ንብረት #{prop_id} ጸድቆ ቻናልና ግሩፕ ላይ ተለጥፏል!")
 
     elif "/reject" in text:
-        await context.bot.send_message(agent_uid, f"❌ ያስገቡት ንብረት **#{prop_id}** በተሳሳተ ክፍያ ወይም ባልተሟላ መረጃ ምክንያት ውድቅ ተደርጓል።", parse_mode="Markdown")
+        try:
+            await context.bot.send_message(
+                agent_uid,
+                f"❌ ያስገቡት ንብረት **#{prop_id}** በተሳሳተ ክፍያ ወይም ባልተሟላ መረጃ ምክንያት ውድቅ ተደርጓል።",
+                parse_mode="Markdown"
+            )
+        except Exception:
+            pass
         await update.message.reply_text(f"❌ ንብረት #{prop_id} ውድቅ ተደርጓል።")
 
 # --- 8. ገዢዎች ቤት መፈለጊያ (/browse) እና ማዘዣ (/request) ---
@@ -720,7 +724,8 @@ async def req_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"ተመሳሳይ ቤት/ቦታ ካለዎት ለደንበኛው ይደውሉ ወይም በ `/list` ይለጥፉ!"
     )
     agents = await asyncio.to_thread(db_get_all_agents)
-    for aid in set(agents + [ADMIN_CHAT_ID]):
+    recipients = set(agents + ([ADMIN_CHAT_ID] if ADMIN_CHAT_ID else []))
+    for aid in recipients:
         try:
             await context.bot.send_message(aid, lead_alert, parse_mode="Markdown")
         except Exception:
@@ -732,7 +737,7 @@ async def req_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- 9. አድሚን የተሸጠ/የተከራየ መዝጊያ (/sold <id>) ---
 
 async def mark_sold(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID:
+    if not ADMIN_CHAT_ID or update.effective_user.id != ADMIN_CHAT_ID:
         return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("አጠቃቀም፡ `/sold <የንብረት_ቁጥር>` (ለምሳሌ፡ `/sold 12`)", parse_mode="Markdown")
@@ -748,9 +753,9 @@ async def mark_sold(update: Update, context: ContextTypes.DEFAULT_TYPE):
     closed_caption = format_property_card(prop, is_closed=True)
 
     try:
-        if prop[9]:
+        if CHANNEL_CHAT_ID and prop[9]:
             await context.bot.edit_message_caption(CHANNEL_CHAT_ID, prop[9], caption=closed_caption, parse_mode="Markdown")
-        if prop[10]:
+        if GROUP_CHAT_ID and prop[10]:
             await context.bot.edit_message_caption(GROUP_CHAT_ID, prop[10], caption=closed_caption, parse_mode="Markdown")
     except Exception as e:
         logger.warning(f"Could not edit closed captions: {e}")
@@ -760,7 +765,7 @@ async def mark_sold(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # --- 10. ማስታወቂያ መልቀቂያ (/ads - ለአድሚን ብቻ) ---
 
 async def post_ads(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID:
+    if not ADMIN_CHAT_ID or update.effective_user.id != ADMIN_CHAT_ID:
         return
 
     bot_info = await context.bot.get_me()
@@ -768,7 +773,6 @@ async def post_ads(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("🤖 ቤት ለመፈለግ / ለመለጠፍ ቦቱን ይጠቀሙ", url=f"https://t.me/{bot_info.username}")
     ]])
 
-    # 1. ከፎቶ ጋር የተላከ ማስታወቂያ ከሆነ (Caption ላይ /ads ሲኖር)
     if update.message.photo:
         raw_caption = update.message.caption or ""
         ad_body = raw_caption.replace("/ads", "", 1).strip()
@@ -783,12 +787,15 @@ async def post_ads(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"━━━━━━━━━━━━━━━━━━━━━"
         )
         photo_id = update.message.photo[-1].file_id
-        await context.bot.send_photo(GROUP_CHAT_ID, photo=photo_id, caption=formatted_ad, reply_markup=markup, parse_mode="Markdown")
-        await context.bot.send_photo(CHANNEL_CHAT_ID, photo=photo_id, caption=formatted_ad, reply_markup=markup, parse_mode="Markdown")
+        await send_to_target_chats(
+            context.bot,
+            send_photo_fn=lambda cid: context.bot.send_photo(
+                cid, photo=photo_id, caption=formatted_ad, reply_markup=markup, parse_mode="Markdown"
+            )
+        )
         await update.message.reply_text("✅ የፎቶ ማስታወቂያው በግሩፕ እና በቻናል ላይ ተለጥፏል!")
         return
 
-    # 2. በጽሑፍ ብቻ የተላከ ማስታወቂያ ከሆነ
     ad_body = " ".join(context.args) if context.args else ""
     if not ad_body:
         await update.message.reply_text(
@@ -805,8 +812,12 @@ async def post_ads(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{ad_body}\n"
         f"━━━━━━━━━━━━━━━━━━━━━"
     )
-    await context.bot.send_message(GROUP_CHAT_ID, formatted_ad, reply_markup=markup, parse_mode="Markdown")
-    await context.bot.send_message(CHANNEL_CHAT_ID, formatted_ad, reply_markup=markup, parse_mode="Markdown")
+    await send_to_target_chats(
+        context.bot,
+        send_text_fn=lambda cid: context.bot.send_message(
+            cid, formatted_ad, reply_markup=markup, parse_mode="Markdown"
+        )
+    )
     await update.message.reply_text("✅ ማስታወቂያው በግሩፕ እና በቻናል ላይ ተለጥፏል!")
 
 # --- 11. ቦቱ እራሱ በየጊዜው የሚለጥፋቸው ማስታወቂያዎች (Auto Custom Ads) ---
@@ -824,11 +835,15 @@ async def auto_promo_loop(app_bot: Application):
             msg_text = CUSTOM_PROMO_MESSAGES[ad_index % len(CUSTOM_PROMO_MESSAGES)]
             ad_index += 1
 
-            await app_bot.bot.send_message(GROUP_CHAT_ID, msg_text, reply_markup=markup, parse_mode="Markdown")
-            await app_bot.bot.send_message(CHANNEL_CHAT_ID, msg_text, reply_markup=markup, parse_mode="Markdown")
-            logger.info("Auto custom promo ad posted successfully.")
+            await send_to_target_chats(
+                app_bot.bot,
+                send_text_fn=lambda cid: app_bot.bot.send_message(
+                    cid, msg_text, reply_markup=markup, parse_mode="Markdown"
+                )
+            )
+            logger.info("Auto custom promo ad cycle completed.")
         except Exception as e:
-            logger.error(f"Error posting auto promo ad: {e}")
+            logger.error(f"Error in auto promo loop: {e}")
 
         await asyncio.sleep(AUTO_PROMO_INTERVAL_HOURS * 3600)
 
@@ -838,6 +853,9 @@ async def post_init(application: Application):
 # --- 12. ዋና ማስነሻ (MAIN) ---
 
 def main():
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN is missing. Set it in Render Environment Variables.")
+
     init_db()
     keep_alive()
     app_bot = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
@@ -845,7 +863,8 @@ def main():
     start_conv = ConversationHandler(
         entry_points=[CommandHandler("start", start)],
         states={INQ_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_inquiry_phone)]},
-        fallbacks=[CommandHandler("start", start)]
+        fallbacks=[CommandHandler("start", start), CommandHandler("cancel", cancel_conv)],
+        per_message=False
     )
 
     reg_conv = ConversationHandler(
@@ -854,7 +873,8 @@ def main():
             REG_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, register_name)],
             REG_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, register_phone)]
         },
-        fallbacks=[CommandHandler("start", start)]
+        fallbacks=[CommandHandler("start", start), CommandHandler("cancel", cancel_conv)],
+        per_message=False
     )
 
     list_conv = ConversationHandler(
@@ -870,7 +890,8 @@ def main():
                 CommandHandler("done", list_done)
             ]
         },
-        fallbacks=[CommandHandler("start", start)]
+        fallbacks=[CommandHandler("start", start), CommandHandler("cancel", cancel_conv)],
+        per_message=False
     )
 
     req_conv = ConversationHandler(
@@ -881,7 +902,8 @@ def main():
             REQ_BUDGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, req_budget)],
             REQ_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, req_phone)]
         },
-        fallbacks=[CommandHandler("start", start)]
+        fallbacks=[CommandHandler("start", start), CommandHandler("cancel", cancel_conv)],
+        per_message=False
     )
 
     app_bot.add_handler(start_conv)
@@ -898,7 +920,7 @@ def main():
     app_bot.add_handler(MessageHandler(filters.REPLY & filters.User(ADMIN_CHAT_ID), admin_decision))
     app_bot.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.TEXT) & ~filters.COMMAND, handle_payment_receipt))
 
-    print("Amharic Multi-Agent Property Marketplace Bot with /ads & Auto Promo is live!")
+    logger.info("Amharic Multi-Agent Property Marketplace Bot with /ads & Auto Promo is starting...")
     app_bot.run_polling()
 
 if __name__ == '__main__':
